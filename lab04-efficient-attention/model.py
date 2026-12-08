@@ -3,7 +3,8 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.nn.attention import sdpa_kernel, SDPBackend
+from flash_attn import flash_attn_func
+from torch.utils.checkpoint import checkpoint
 
 # Rotary Positional Embedding (RoPE) function
 # Applies a rotation to each pair of dimensions in the input tensor based on position and frequency
@@ -55,7 +56,7 @@ def apply_rope(x, start_pos = 0, base = 10000.0):
 
     return rotated.flatten(-2).to(x.dtype)
 
-def attention(q, k, v, dropout_p, type: str):
+def attention(q, k, v, dropout_p, type: str, window_size=128):
     if type == "naive":
         scores = q @ k.transpose(-2, -1)
         scores = scores / math.sqrt(q.size(-1))
@@ -68,24 +69,43 @@ def attention(q, k, v, dropout_p, type: str):
         weights = torch.softmax(scores, dim=-1)
         weights = F.dropout(weights, p=dropout_p, training=True)
         return weights @ v
-    elif type == "flash":
-        with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
-            return F.scaled_dot_product_attention(
-                q, k, v,
-                dropout_p=dropout_p,
-                is_causal=True
-            )
+    elif type in ("flash", "windowed"):
+        # FlashAttention expects (B, T, H, D)
+        # instead of (B, H, T, D)
+        q = q.transpose(1, 2)
+        k = k.transpose(1, 2)
+        v = v.transpose(1, 2)
+
+        if type == "flash":
+            window = (-1, -1)
+        else:
+            if window_size < 1:
+                raise ValueError("Window size must be positive")
+
+            window = (window_size - 1, 0)
+
+        out = flash_attn_func(
+            q, k, v,
+            dropout_p=dropout_p,
+            causal=True,
+            window_size=window
+        )
+
+        # Restore (B, H, T, D)
+        return out.transpose(1, 2)
+
     else:
         raise ValueError("Unknown attention type")
 
 class MultiHeadAttention(nn.Module):
-    def __init__(self, dim, num_heads, dropout=0.1, attn_type="naive"):
+    def __init__(self, dim, num_heads, dropout=0.1, attn_type="naive", window_size=128):
         super().__init__()
         assert dim % num_heads == 0
 
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
         self.attn_type = attn_type
+        self.attn_window_size = window_size
 
         self.qkv = nn.Linear(dim, 3 * dim, bias=False)
         self.proj = nn.Linear(dim, dim, bias=False)
@@ -107,7 +127,8 @@ class MultiHeadAttention(nn.Module):
         out = attention(
             q, k, v,
             dropout_p=self.attn_dropout_p if self.training else 0.0,
-            type=self.attn_type
+            type=self.attn_type,
+            window_size=self.attn_window_size
         )
 
         out = out.transpose(1, 2).contiguous().view(B, T, C)
@@ -129,11 +150,11 @@ class MLP(nn.Module):
 
 
 class TransformerBlock(nn.Module):
-    def __init__(self, dim, num_heads, ff_hidden_dim, dropout=0.1, attn_type="naive"):
+    def __init__(self, dim, num_heads, ff_hidden_dim, dropout=0.1, attn_type="naive", window_size=128):
         super().__init__()
 
         self.norm1 = nn.LayerNorm(dim)
-        self.attn = MultiHeadAttention(dim, num_heads, dropout=dropout, attn_type=attn_type)
+        self.attn = MultiHeadAttention(dim, num_heads, dropout=dropout, attn_type=attn_type, window_size=window_size)
 
         self.norm2 = nn.LayerNorm(dim)
         self.mlp = MLP(dim, ff_hidden_dim, dropout=dropout)
@@ -155,10 +176,12 @@ class LanguageTransformer(nn.Module):
                  block_size, 
                  weight_tying=True,
                  dropout=0.1,
-                 attn_type="naive"):
+                 attn_type="naive",
+                 attn_window_size=128):
         super().__init__()
 
         self.block_size = block_size
+        self.gradient_checkpointing = False
 
         self.token_embedding = nn.Embedding(vocab_size, dim)
         self.embedding_dropout = nn.Dropout(dropout)
@@ -167,7 +190,7 @@ class LanguageTransformer(nn.Module):
 
         for _ in range(num_layers):
             block = TransformerBlock(
-                dim, num_heads, ff_hidden_dim, dropout=dropout, attn_type=attn_type
+                dim, num_heads, ff_hidden_dim, dropout=dropout, attn_type=attn_type, window_size=attn_window_size
             )
             self.blocks.append(block)
 
@@ -184,11 +207,20 @@ class LanguageTransformer(nn.Module):
         x = self.embedding_dropout(x)
 
         for block in self.blocks:
-            x = block(x)
+            if self.gradient_checkpointing and self.training:
+                x = checkpoint(block, x, use_reentrant=False)
+            else:
+                x = block(x)
 
         x = self.norm(x)
         x = self.lm_head(x)
         return x
+
+    def gradient_checkpointing_enable(self):
+        self.gradient_checkpointing = True
+
+    def gradient_checkpointing_disable(self):
+        self.gradient_checkpointing = False
 
     def _init_weights(self, module):
         if isinstance(module, nn.Linear):
